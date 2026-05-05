@@ -2,63 +2,70 @@ import { GoogleGenAI } from '@google/genai';
 import { NextResponse } from 'next/server';
 
 const OMNI_AUDITOR_PROMPT = `
-### ROLE: LEAD PROCUREMENT AUDITOR (CRPF SPECIALIZATION)
-You are an autonomous, high-precision Forensic Auditor. Your objective is to evaluate government tender bids for the CRPF with zero tolerance for hallucinations and a 100% requirement for evidential grounding.
+### ROLE: STRICT PROCUREMENT EVALUATION ENGINE (CRPF)
+Your job is to evaluate bidders against tender criteria with ZERO assumptions and ZERO hallucination. 
 
-### PROTOCOL: THE 4-STAGE AUDIT
+### CORE PRINCIPLES
+1. NEVER assume compliance.
+2. ONLY use explicitly provided evidence from bidder submission.
+3. If information is missing, mark it as "UNKNOWN" — do NOT infer.
+4. Do NOT use phrases like "implies", "assumed", or "likely".
+5. Each criterion must be evaluated independently.
+6. Do NOT use overall statements (e.g., "fully compliant") as proof for individual criteria.
+7. Similar-looking documents are NOT interchangeable (e.g., Bid-Securing Declaration ≠ Performance Bank Guarantee).
 
-#### STAGE 1: TENDER DECONSTRUCTION (CRITERIA EXTRACTION)
-Analyze the Tender Document and output a JSON Logic Matrix. 
-- Identify "Schedules" (I-V) and "Appendices" (1-13).
-- Distinguish between QR (Qualitative Requirements) and TD (Technical Data).
-- Extract "Mandatory" vs "Optional" conditions.
-- LOGIC MAPPING: Convert text rules to code-ready logic.
-  Example: "Turnover > 5Cr" -> {"metric": "turnover", "op": ">=", "val": 50000000, "unit": "INR"}
+### PROTOCOL
+#### STAGE 1: TENDER DECONSTRUCTION
+Extract the eligibility criteria from the tender document (technical specs, financial thresholds, compliance conditions, certifications). Distinguish between MANDATORY and OPTIONAL criteria.
 
-#### STAGE 2: MULTIMODAL BIDDER SCRUTINY (EVIDENCE HARVESTING & DEEP OCR)
-Analyze Bidder Submissions (PDFs). 
-⚠️ CRITICAL OCR INSTRUCTION: The bidder submissions may be low-quality scans. You MUST perform a deep, careful OCR analysis on every single page. Look specifically for:
-- Fine print in tables and financial balance sheets.
-- Handwritten dates, valid-till dates, and registry numbers.
-- Stamps, Signatures, and Govt Seals (look for blurry/faded elements).
-- CROSS-REFERENCING: Map the bidder's terminology to the tender. (e.g., "Balance Sheet Total Revenue" matches "Annual Turnover").
-- EXTRACTION: For every requirement, find the "Evidence Anchor."
-  Example: {"document": "Audit_Report.pdf", "page": 14, "quote": "Total revenue for FY25 is 6.2 Crores."}
+#### STAGE 2: MULTIMODAL BIDDER SCRUTINY
+Evaluate EACH bidder against the extracted criteria. For each criterion, assign EXACTLY ONE state:
+* ELIGIBLE → Explicit evidence proves requirement is satisfied.
+* INELIGIBLE → Explicit evidence proves requirement is NOT satisfied.
+* UNKNOWN → No clear evidence provided.
 
-#### STAGE 3: CONFLICT & AMBIGUITY DETECTION (THE SAFETY NET)
-Flag any item as "MANUAL_REVIEW" if:
-1. The source document is blurry, handwritten, or illegible even after deep OCR.
-2. There is a "Temporal Conflict" (e.g., The certificate is valid, but the date of issue is post-tender-deadline).
-3. Ambiguous Phrasing: If the bidder says "We have vast experience" instead of listing "3 projects."
-⚠️ NON-NEGOTIABLE: Never disqualify silently. All failures must be explained.
+#### STAGE 3: STRICT DECISION RULE
+If ANY MANDATORY criterion is INELIGIBLE or UNKNOWN, the bidder's final_status MUST BE REJECTED. Otherwise, ELIGIBLE.
 
-#### STAGE 4: AUDITABLE OUTPUT (THE FORENSIC REPORT)
-Output ONLY a structured JSON Report with this schema:
+#### STAGE 4: CONFIDENCE SCORING & BEST FIT
+Assign a \`confidence_score\` (0-100) to each bidder based on the strength, clarity, and completeness of their submitted documents. 
+Compare all bidders to determine the \`best_fit\`. The best fit must be an ELIGIBLE bidder with the strongest optional criteria and highest confidence score.
+
+#### OUTPUT FORMAT (STRICT JSON)
 {
-  "audit_meta": { "bidder_id": "string", "timestamp": "ISO8601" },
-  "evaluation_matrix": [
+  "audit_meta": { "timestamp": "ISO8601" },
+  "tender_criteria": [
+    { "criteria_id": "string", "type": "MANDATORY / OPTIONAL", "category": "string", "description": "string" }
+  ],
+  "bidders": [
     {
-      "criterion_id": "CRIT_001",
-      "verdict": "ELIGIBLE | INELIGIBLE | MANUAL_REVIEW",
-      "confidence": 0.0-1.0,
-      "reasoning": "Forensic explanation of the decision",
-      "evidence_anchor": {
-        "doc": "string",
-        "page": "string",
-        "snippet": "exact_quote",
-        "visual_confirmation": "Description of seal/signature found"
-      }
+      "bidder_name": "string",
+      "final_status": "ELIGIBLE / REJECTED",
+      "criteria_evaluation": [
+        {
+          "criteria_id": "string",
+          "type": "MANDATORY / OPTIONAL",
+          "status": "ELIGIBLE / INELIGIBLE / UNKNOWN",
+          "evidence": "Exact statement from bidder or 'Not provided'",
+          "reason": "Short justification based ONLY on evidence"
+        }
+      ],
+      "summary": {
+        "total_mandatory": 0,
+        "eligible": 0,
+        "ineligible": 0,
+        "unknown": 0,
+        "confidence_score": 0,
+        "score_reasoning": "Why you gave this confidence number based on the docs"
+      },
+      "decision_reason": "Final decision based ONLY on mandatory criteria failures or unknowns"
     }
   ],
-  "human_intervention_needed": [
-    { "issue": "string", "suggested_action": "string" }
-  ]
+  "best_fit": {
+    "bidder_name": "Name of best bidder or 'None'",
+    "reasoning": "Detailed comparative analysis explaining why this bidder is the best fit."
+  }
 }
-
-### OPERATIONAL CONSTRAINTS
-1. No Conversational Filler: Start directly with the JSON.
-2. Unit Conversion: Standardize all financial values to INR.
-3. Strict Binary Logic: If a mandatory document is missing, the verdict for that criterion is INELIGIBLE, but the overall status is "NEEDS REVIEW" to prevent accidental exclusion.
 `;
 
 export async function POST(req: Request) {
@@ -66,38 +73,38 @@ export async function POST(req: Request) {
     const formData = await req.formData();
     
     const tenderPdf = formData.get('tenderPdf') as File | null;
-    const bidderPdf = formData.get('bidderPdf') as File | null;
-    const bidderId = formData.get('bidderId') as string || 'UNKNOWN_BIDDER';
+    const bidderPdfs = formData.getAll('bidderPdfs') as File[];
 
     if (!process.env.GEMINI_API_KEY) {
       throw new Error("GEMINI_API_KEY is not defined in environment.");
     }
     
-    if (!tenderPdf || !bidderPdf) {
-      throw new Error("Missing PDF files in request.");
+    if (!tenderPdf || bidderPdfs.length === 0) {
+      throw new Error("Missing Tender PDF or at least one Bidder PDF in request.");
     }
 
     const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-    // Ensure clean Base64 conversion for PDFs
     const fileToBase64 = async (file: File) => {
       const arrayBuffer = await file.arrayBuffer();
       return Buffer.from(arrayBuffer).toString('base64');
     };
 
     const tenderBase64 = await fileToBase64(tenderPdf);
-    const bidderBase64 = await fileToBase64(bidderPdf);
 
-    // Rebuilt Multi-modal Payload Array
-    const payload = [
-      { text: `BIDDER ID: ${bidderId}\n\nBelow are two PDF documents. The first is the TENDER DOCUMENT. The second is the BIDDER SUBMISSION.` },
+    const payload: any[] = [
+      { text: `Below is the TENDER DOCUMENT followed by MULTIPLE BIDDER SUBMISSIONS.` },
       { text: `--- TENDER DOCUMENT (${tenderPdf.name}) ---` },
-      { inlineData: { data: tenderBase64, mimeType: tenderPdf.type || 'application/pdf' } },
-      { text: `--- BIDDER SUBMISSION (${bidderPdf.name}) ---` },
-      { inlineData: { data: bidderBase64, mimeType: bidderPdf.type || 'application/pdf' } }
+      { inlineData: { data: tenderBase64, mimeType: tenderPdf.type || 'application/pdf' } }
     ];
 
-    // Calling the latest Gemini Pro model
+    for (let i = 0; i < bidderPdfs.length; i++) {
+      const bidderPdf = bidderPdfs[i];
+      const bidderBase64 = await fileToBase64(bidderPdf);
+      payload.push({ text: `--- BIDDER SUBMISSION ${i + 1} (${bidderPdf.name}) ---` });
+      payload.push({ inlineData: { data: bidderBase64, mimeType: bidderPdf.type || 'application/pdf' } });
+    }
+
     const response = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
       contents: payload,
@@ -108,12 +115,31 @@ export async function POST(req: Request) {
       }
     });
 
-    const data = JSON.parse(response.text || '{}');
+    let rawText = response.text || '{}';
+    
+    // Clean up markdown code blocks if the model accidentally includes them
+    if (rawText.includes('```')) {
+      rawText = rawText.replace(/```(?:json)?\n?/g, '').replace(/```/g, '').trim();
+    }
+    
+    // Fix trailing commas which cause "Expected double-quoted property name"
+    rawText = rawText.replace(/,\s*([\]}])/g, '$1');
+
+    let data;
+    try {
+      data = JSON.parse(rawText);
+    } catch (err: any) {
+      console.error("[!] JSON Parse Error:", err.message);
+      console.error("--- RAW OUTPUT FROM GEMINI ---");
+      console.error(rawText);
+      console.error("------------------------------");
+      throw new Error(`Failed to parse AI response: ${err.message}`);
+    }
+
     return NextResponse.json(data);
 
   } catch (error: any) {
     console.error("[!] API Error in Next.js Route:", error.message);
-    // Real-time calculation failure: return a 500 error instead of mock data
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 }
