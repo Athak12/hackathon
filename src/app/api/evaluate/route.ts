@@ -13,6 +13,7 @@ Your job is to evaluate bidders against tender criteria with ZERO assumptions an
 5. Each criterion must be evaluated independently.
 6. Do NOT use overall statements (e.g., "fully compliant") as proof for individual criteria.
 7. Similar-looking documents are NOT interchangeable (e.g., Bid-Securing Declaration ≠ Performance Bank Guarantee).
+8. If GST Validation details are provided in the prompt for a bidder, you MUST ensure that their GSTIN is listed as "Active". If it is "Inactive" or "Invalid" or if there's an error, mark any GST-related or registration-related criteria as INELIGIBLE.
 
 ### PROTOCOL
 #### STAGE 1: TENDER DECONSTRUCTION
@@ -68,6 +69,71 @@ Compare all bidders to determine the \`best_fit\`. The best fit must be an ELIGI
 }
 `;
 
+async function extractGstin(ai: GoogleGenAI, bidderBase64: string, mimeType: string): Promise<string | null> {
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: [
+        { text: 'Extract the 15-character GSTIN (Goods and Services Tax Identification Number) from this document. If you find one, return ONLY the 15-character alphanumeric string without any other text. If you cannot find any GSTIN, return "NONE".' },
+        { inlineData: { data: bidderBase64, mimeType } }
+      ],
+      config: { temperature: 0.0 }
+    });
+    const text = response.text?.trim() || 'NONE';
+    if (text === 'NONE' || text.length < 15) return null;
+    return text.replace(/[^A-Za-z0-9]/g, ''); // Ensure only alphanumeric
+  } catch (err) {
+    console.error("Error extracting GSTIN:", err);
+    return null;
+  }
+}
+
+async function verifyGst(ai: GoogleGenAI, gstin: string): Promise<any> {
+  const maxRetries = 3;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      console.log(`[GST] Verifying GSTIN ${gstin} (Attempt ${attempt})`);
+      const captchaRes = await fetch('http://127.0.0.1:5000/api/v1/getCaptcha');
+      if (!captchaRes.ok) throw new Error("Failed to get captcha");
+      const captchaData = await captchaRes.json();
+      
+      const sessionId = captchaData.sessionId;
+      const base64Image = captchaData.image.replace('data:image/png;base64,', '');
+
+      // Solve Captcha with Gemini
+      const solveRes = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: [
+          { text: 'Read the characters in this CAPTCHA image. Return ONLY the characters as a plain string, with no other text, spaces, or formatting.' },
+          { inlineData: { data: base64Image, mimeType: 'image/png' } }
+        ],
+        config: { temperature: 0.0 }
+      });
+      
+      let captchaText = solveRes.text?.trim() || '';
+      console.log(`[GST] Solved CAPTCHA as: ${captchaText}`);
+
+      const gstRes = await fetch('http://127.0.0.1:5000/api/v1/getGSTDetails', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, GSTIN: gstin, captcha: captchaText })
+      });
+      const gstDetails = await gstRes.json();
+
+      // If it says invalid captcha or something, we retry. 
+      if (gstDetails.error && gstDetails.error.toLowerCase().includes('captcha')) {
+        console.log("[GST] Captcha was incorrect, retrying...");
+        continue;
+      }
+      
+      return gstDetails;
+    } catch (err) {
+      console.error(`[GST] Error verifying GSTIN:`, err);
+    }
+  }
+  return { error: "Failed to verify GST after retries." };
+}
+
 export async function POST(req: Request) {
   try {
     const formData = await req.formData();
@@ -101,8 +167,21 @@ export async function POST(req: Request) {
     for (let i = 0; i < bidderPdfs.length; i++) {
       const bidderPdf = bidderPdfs[i];
       const bidderBase64 = await fileToBase64(bidderPdf);
+      const mimeType = bidderPdf.type || 'application/pdf';
+      
       payload.push({ text: `--- BIDDER SUBMISSION ${i + 1} (${bidderPdf.name}) ---` });
-      payload.push({ inlineData: { data: bidderBase64, mimeType: bidderPdf.type || 'application/pdf' } });
+      
+      // Attempt GST Extraction
+      const gstin = await extractGstin(ai, bidderBase64, mimeType);
+      if (gstin) {
+         console.log(`[Bidder ${i+1}] Extracted GSTIN: ${gstin}`);
+         const gstResult = await verifyGst(ai, gstin);
+         payload.push({ text: `[GST VALIDATION DATA FOR BIDDER ${i + 1}]\nExtracted GSTIN: ${gstin}\nValidation API Response: ${JSON.stringify(gstResult, null, 2)}\n(Use this to verify if their GST is valid and active. Note that if the result contains an error or if the status is not 'Active', you should reject their GST compliance.)`});
+      } else {
+         payload.push({ text: `[GST VALIDATION DATA FOR BIDDER ${i + 1}]\nNo GSTIN could be extracted from their submission.`});
+      }
+      
+      payload.push({ inlineData: { data: bidderBase64, mimeType } });
     }
 
     const response = await ai.models.generateContent({
